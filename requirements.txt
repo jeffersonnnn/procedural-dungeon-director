@@ -1,0 +1,12 @@
+# Core runtime
+PyYAML>=6.0
+numpy>=1.24
+watchdog>=3.0
+
+# Optional tile-based rendering backend
+pygame>=2.5
+
+# Development
+pytest>=7.4
+ruff>=0.4
+mypy>=1.8
