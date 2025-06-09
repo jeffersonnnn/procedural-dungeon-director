@@ -1,0 +1,36 @@
+# Default engine configuration for procedural-dungeon-director.
+# Any key may be overridden by a user config file or environment variables
+# (see dungeon_director/config.py for the DUNGEON_DIRECTOR_* variables).
+
+simulation:
+  seed: 1337
+  tick_rate: 20            # simulation ticks per second
+  headless: false
+  max_ticks: 0             # 0 = unbounded
+
+director:
+  # Tension is a 0..1 scalar that the director tries to steer along a curve.
+  target_tension_low: 0.25
+  target_tension_high: 0.85
+  build_up_ticks: 600      # ticks spent ramping toward peak tension
+  peak_hold_ticks: 120     # ticks held at peak before relief
+  relax_ticks: 400         # ticks spent in the relief phase
+  decay_per_tick: 0.002    # passive tension decay
+  stress_weights:
+    health_delta: 0.5
+    retreat_frequency: 0.3
+    resource_hoarding: 0.2
+  spawn_density_range: [0.2, 1.5]
+  loot_multiplier_range: [0.5, 2.0]
+
+generator:
+  chunk_size: 32
+  min_rooms: 6
+  max_rooms: 18
+  wfc_max_retries: 8
+  lock_key_depth: 3
+  lazy_regen_radius: 2     # chunks beyond this distance stay unresolved
+
+rendering:
+  backend: curses          # curses | pygame | none
+  tile_size: 16
