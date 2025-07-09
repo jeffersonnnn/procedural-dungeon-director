@@ -1,12 +1,9 @@
-# Core runtime
-PyYAML>=6.0
-numpy>=1.24
-watchdog>=3.0
+# Core runtime dependencies (mirrors [project.dependencies] in pyproject.toml)
+numpy>=1.24,<3
+PyYAML>=6.0,<7
 
-# Optional tile-based rendering backend
-pygame>=2.5
-
-# Development
-pytest>=7.4
-ruff>=0.4
-mypy>=1.8
+# Optional backends: install via `pip install -e .[pygame,terminal,mods,sim]`
+# pygame>=2.5,<3
+# windows-curses>=2.3; sys_platform == 'win32'
+# watchdog>=3.0,<5
+# matplotlib>=3.7,<4
