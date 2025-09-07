@@ -1,36 +1,64 @@
-# Default engine configuration for procedural-dungeon-director.
-# Any key may be overridden by a user config file or environment variables
-# (see dungeon_director/config.py for the DUNGEON_DIRECTOR_* variables).
+# Default configuration for procedural-dungeon-director.
+# Values here are overridden by user config files and content packs.
 
 simulation:
   seed: 1337
   tick_rate: 20            # simulation ticks per second
-  headless: false
-  max_ticks: 0             # 0 = unbounded
+  max_ticks: 0             # 0 = unlimited (interactive mode)
+
+layout:
+  width: 64
+  height: 48
+  min_room_size: 4
+  max_room_size: 12
+  max_rooms: 24
+  corridor_width: 1
+  chunk_size: 16           # cells per chunk for lazy regeneration
+
+telemetry:
+  window_ticks: 200        # rolling window length for stress signals
+  sample_interval: 5       # ticks between telemetry samples
+  signals:
+    health_delta:
+      weight: 0.45
+      normalize_by: max_health
+    retreat_frequency:
+      weight: 0.30
+      retreat_distance: 3  # tiles moved away from nearest hostile
+    resource_hoarding:
+      weight: 0.25
+      unused_consumable_threshold: 5
 
 director:
-  # Tension is a 0..1 scalar that the director tries to steer along a curve.
-  target_tension_low: 0.25
-  target_tension_high: 0.85
-  build_up_ticks: 600      # ticks spent ramping toward peak tension
-  peak_hold_ticks: 120     # ticks held at peak before relief
-  relax_ticks: 400         # ticks spent in the relief phase
-  decay_per_tick: 0.002    # passive tension decay
-  stress_weights:
-    health_delta: 0.5
-    retreat_frequency: 0.3
-    resource_hoarding: 0.2
-  spawn_density_range: [0.2, 1.5]
-  loot_multiplier_range: [0.5, 2.0]
+  tension:
+    initial: 0.2
+    min: 0.0
+    max: 1.0
+    decay_per_tick: 0.002  # natural relaxation toward baseline
+    smoothing: 0.15        # EMA factor applied to raw stress input
+  phases:
+    build_up:
+      threshold: 0.0
+      spawn_multiplier: 1.0
+      loot_multiplier: 1.0
+    peak:
+      threshold: 0.75
+      spawn_multiplier: 1.4
+      loot_multiplier: 0.8
+      max_duration_ticks: 400
+    relax:
+      threshold: 0.0
+      spawn_multiplier: 0.3
+      loot_multiplier: 1.3
+      min_duration_ticks: 300
+  spawn:
+    base_density: 0.05     # expected hostiles per open tile in a fresh chunk
+    max_active: 40
+    min_distance_from_player: 6
+  loot:
+    base_drop_chance: 0.12
+    pity_after_rooms: 4    # guarantee a drop after N empty rooms
 
-generator:
-  chunk_size: 32
-  min_rooms: 6
-  max_rooms: 18
-  wfc_max_retries: 8
-  lock_key_depth: 3
-  lazy_regen_radius: 2     # chunks beyond this distance stay unresolved
-
-rendering:
-  backend: curses          # curses | pygame | none
-  tile_size: 16
+logging:
+  level: INFO
+  telemetry_dump: false

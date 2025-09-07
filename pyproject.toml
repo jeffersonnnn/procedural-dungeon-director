@@ -5,48 +5,41 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "procedural-dungeon-director"
 version = "0.1.0"
-description = "An adaptive roguelike engine where an AI director dynamically reshapes dungeons, encounters, and narrative pacing based on real-time player behavior modeling."
+description = "An adaptive roguelike engine where an AI director reshapes dungeons, encounters, and pacing based on real-time player behavior modeling."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Dungeon Director Contributors" }]
-keywords = ["roguelike", "procedural-generation", "ai-director", "ecs", "wfc"]
+authors = [{ name = "Procedural Dungeon Director Contributors" }]
+keywords = ["roguelike", "procedural-generation", "ai-director", "ecs", "game-engine"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "License :: OSI Approved :: MIT License",
     "Topic :: Games/Entertainment :: Role-Playing",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "numpy>=1.24,<3",
-    "PyYAML>=6.0,<7",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
-# Tile-based rendering backend.
-pygame = ["pygame>=2.5,<3"]
-# curses ships with CPython on POSIX; Windows needs a shim.
+pygame = ["pygame>=2.5"]
 terminal = ["windows-curses>=2.3; sys_platform == 'win32'"]
-# Hot-reloading of YAML content packs.
-mods = ["watchdog>=3.0,<5"]
-# Headless batch simulation and heatmap output.
-sim = ["matplotlib>=3.7,<4"]
 dev = [
     "pytest>=7.4",
     "pytest-cov>=4.1",
-    "hypothesis>=6.80",
     "ruff>=0.4",
     "mypy>=1.8",
     "types-PyYAML>=6.0",
 ]
-all = [
-    "procedural-dungeon-director[pygame,terminal,mods,sim]",
-]
 
 [project.scripts]
 dungeon-director = "dungeon_director.__main__:main"
+
+[tool.setuptools]
+include-package-data = true
 
 [tool.setuptools.packages.find]
 include = ["dungeon_director*"]
@@ -55,11 +48,25 @@ include = ["dungeon_director*"]
 dungeon_director = ["data/*.yaml"]
 
 [tool.pytest.ini_options]
+minversion = "7.0"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "slow: long-running headless simulation tests",
-    "determinism: replay and seed reproducibility checks",
+    "determinism: tests asserting seeded replay reproducibility",
+]
+
+[tool.coverage.run]
+source = ["dungeon_director"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
 ]
 
 [tool.ruff]
@@ -75,15 +82,17 @@ known-first-party = ["dungeon_director"]
 
 [tool.mypy]
 python_version = "3.10"
-warn_unused_ignores = true
+warn_unused_configs = true
 warn_redundant_casts = true
+warn_unused_ignores = true
 disallow_untyped_defs = true
 no_implicit_optional = true
+strict_equality = true
 
 [[tool.mypy.overrides]]
-module = ["pygame.*", "watchdog.*"]
+module = ["pygame.*"]
 ignore_missing_imports = true
 
-[tool.coverage.run]
-source = ["dungeon_director"]
-branch = true
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
