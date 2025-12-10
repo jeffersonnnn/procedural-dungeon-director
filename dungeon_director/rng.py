@@ -1,10 +1,15 @@
-"""Deterministic random number streams.
+"""Deterministic, seedable random streams for the simulation loop.
 
-Every subsystem (level generation, spawning, loot, narrative) draws from its
-own named sub-stream forked from a single root seed. Forking is derived from a
-stable hash of the parent seed and the stream name, so adding a new consumer
-in one subsystem never perturbs the sequence observed by another. This is what
-makes replays and bug reproduction reliable.
+Every subsystem (layout, director, spawns, narrative) pulls randomness from
+its own named stream forked off a single root seed. That keeps one
+subsystem's draws from shifting another's, which replays and bug
+reproduction depend on.
+
+Child seeds used to come from ``hash((seed, name))``. String hashing is
+salted per interpreter process (``PYTHONHASHSEED``), so forked streams, and
+every dungeon built from them, differed between runs that shared a seed.
+Child seeds now come from a BLAKE2b digest, which is stable across processes,
+platforms and Python versions.
 """
 
 from __future__ import annotations
@@ -15,91 +20,108 @@ from typing import Any, MutableSequence, Sequence, TypeVar
 
 T = TypeVar("T")
 
-_SEED_BYTES = 8
+_MASK64 = (1 << 64) - 1
 
 
 def derive_seed(parent_seed: int, name: str) -> int:
-    """Derive a child seed from ``parent_seed`` and a stream ``name``.
+    """Return a stable 64-bit seed for the child stream ``name``.
 
-    Uses BLAKE2b rather than ``hash()`` because the builtin is salted per
-    process and would break cross-run determinism.
+    The result depends only on ``parent_seed`` and ``name``. It does not
+    depend on interpreter state such as hash randomisation.
     """
-    digest = hashlib.blake2b(
-        f"{parent_seed}:{name}".encode("utf-8"), digest_size=_SEED_BYTES
-    ).digest()
+    if not isinstance(name, str):
+        raise TypeError(f"stream name must be str, got {type(name).__name__}")
+    payload = f"{parent_seed & _MASK64}:{name}".encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
     return int.from_bytes(digest, "big")
 
 
-class RNGStream:
+class RNG:
     """A named, seedable random stream that can fork child streams."""
 
-    __slots__ = ("seed", "name", "_rng", "_children")
+    __slots__ = ("seed", "name", "_random", "_children")
 
     def __init__(self, seed: int, name: str = "root") -> None:
-        self.seed = int(seed)
+        self.seed = int(seed) & _MASK64
         self.name = name
-        self._rng = random.Random(self.seed)
-        self._children: dict[str, RNGStream] = {}
+        self._random = random.Random(self.seed)
+        self._children: dict[str, RNG] = {}
 
-    def fork(self, name: str) -> "RNGStream":
-        """Return the child stream called ``name``, creating it on first use.
+    def __repr__(self) -> str:
+        return f"RNG(name={self.name!r}, seed={self.seed:#018x})"
 
-        Repeated calls with the same name return the same stream object so
-        that state is preserved across calls within a run.
+    # ------------------------------------------------------------------
+    # Stream management
+    # ------------------------------------------------------------------
+    def fork(self, name: str) -> "RNG":
+        """Return the child stream called ``name``.
+
+        Forking does not consume values from this stream. Repeated calls
+        with the same name return the same child object, so subsystems that
+        share a name also share one sequence.
         """
         child = self._children.get(name)
         if child is None:
-            child = RNGStream(derive_seed(self.seed, name), f"{self.name}/{name}")
+            child = RNG(derive_seed(self.seed, name), name=f"{self.name}/{name}")
             self._children[name] = child
         return child
 
-    def fresh(self, name: str) -> "RNGStream":
-        """Return a brand-new stream for ``name`` without caching it.
+    def getstate(self) -> tuple[Any, ...]:
+        return self._random.getstate()
 
-        Useful for regenerating a chunk from scratch with identical output.
-        """
-        return RNGStream(derive_seed(self.seed, name), f"{self.name}/{name}")
+    def setstate(self, state: tuple[Any, ...]) -> None:
+        self._random.setstate(state)
 
+    # ------------------------------------------------------------------
+    # Draws
+    # ------------------------------------------------------------------
     def random(self) -> float:
-        return self._rng.random()
-
-    def randint(self, low: int, high: int) -> int:
-        """Inclusive on both ends, matching :func:`random.randint`."""
-        return self._rng.randint(low, high)
+        return self._random.random()
 
     def uniform(self, low: float, high: float) -> float:
-        return self._rng.uniform(low, high)
+        return self._random.uniform(low, high)
+
+    def randint(self, low: int, high: int) -> int:
+        """Return an integer in ``[low, high]`` (inclusive)."""
+        return self._random.randint(low, high)
 
     def chance(self, probability: float) -> bool:
-        return self._rng.random() < probability
+        if probability <= 0.0:
+            return False
+        if probability >= 1.0:
+            return True
+        return self._random.random() < probability
 
     def choice(self, items: Sequence[T]) -> T:
         if not items:
-            raise IndexError("cannot choose from an empty sequence")
-        return items[self._rng.randrange(len(items))]
+            raise IndexError(f"cannot choose from an empty sequence ({self.name})")
+        return items[self._random.randrange(len(items))]
 
     def weighted_choice(self, items: Sequence[T], weights: Sequence[float]) -> T:
         if len(items) != len(weights):
             raise ValueError("items and weights must have the same length")
-        total = sum(weights)
-        if not items or total <= 0:
-            raise ValueError("weighted_choice requires positive total weight")
-        threshold = self._rng.random() * total
+        if not items:
+            raise IndexError(f"cannot choose from an empty sequence ({self.name})")
+        if any(w < 0 for w in weights):
+            raise ValueError("weights must be non-negative")
+        total = float(sum(weights))
+        if total <= 0.0:
+            raise ValueError("at least one weight must be positive")
+        target = self._random.random() * total
         cumulative = 0.0
         for item, weight in zip(items, weights):
             cumulative += weight
-            if threshold < cumulative:
+            if target < cumulative:
                 return item
-        return items[-1]
+        # Floating-point rounding can leave target at or just past the total.
+        # Fall back to the last item that has a positive weight.
+        for item, weight in zip(reversed(items), reversed(weights)):
+            if weight > 0:
+                return item
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def shuffle(self, items: MutableSequence[Any]) -> None:
-        self._rng.shuffle(items)
+        self._random.shuffle(items)
 
-    def get_state(self) -> tuple[Any, ...]:
-        return self._rng.getstate()
-
-    def set_state(self, state: tuple[Any, ...]) -> None:
-        self._rng.setstate(state)
-
-    def __repr__(self) -> str:
-        return f"RNGStream(name={self.name!r}, seed={self.seed})"
+    def sample(self, items: Sequence[T], k: int) -> list[T]:
+        return self._random.sample(list(items), k)
