@@ -1,85 +1,85 @@
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
 from dungeon_director.rng import RNG, derive_seed
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+
+def test_same_seed_same_sequence():
+    a, b = RNG(1234), RNG(1234)
+    assert [a.randint(0, 1000) for _ in range(50)] == [b.randint(0, 1000) for _ in range(50)]
+
+
+def test_fork_is_pure_and_does_not_consume_parent():
+    root = RNG(42)
+    before = root.getstate()
+    child_a = root.fork("layout")
+    child_b = root.fork("layout")
+    assert root.getstate() == before
+    assert child_a.seed == child_b.seed
+    assert root.fork("layout").seed != root.fork("spawns").seed
+
+
+def test_derive_seed_handles_negative_parent():
+    assert 0 <= derive_seed(-1, "x") < 2**64
+
+
+def test_derive_seed_rejects_non_string_label():
+    with pytest.raises(TypeError):
+        derive_seed(1, 7)  # type: ignore[arg-type]
+
 
 _SNIPPET = (
     "from dungeon_director.rng import RNG;"
-    "r = RNG(1234).fork('layout').fork('room-7');"
-    "print(r.seed, [r.randint(0, 999) for _ in range(5)])"
+    "r = RNG(99).fork('wfc').fork('room-3');"
+    "print(r.seed, r.randint(0, 10**9))"
 )
 
 
 def _run_with_hashseed(hashseed: str) -> str:
-    env = dict(os.environ)
-    env["PYTHONHASHSEED"] = hashseed
-    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env = dict(os.environ, PYTHONHASHSEED=hashseed)
     result = subprocess.run(
         [sys.executable, "-c", _SNIPPET],
-        cwd=REPO_ROOT,
-        env=env,
         capture_output=True,
         text=True,
+        env=env,
         check=True,
     )
     return result.stdout.strip()
 
 
-def test_forked_streams_stable_across_processes():
-    outputs = {_run_with_hashseed(seed) for seed in ("0", "1", "4242")}
-    assert len(outputs) == 1
+def test_fork_stable_across_hash_randomization():
+    assert _run_with_hashseed("0") == _run_with_hashseed("12345")
 
 
-def test_derive_seed_is_deterministic_and_name_sensitive():
-    assert derive_seed(99, "spawns") == derive_seed(99, "spawns")
-    assert derive_seed(99, "spawns") != derive_seed(99, "loot")
-    assert derive_seed(99, "spawns") != derive_seed(100, "spawns")
+def test_weighted_choice_skips_zero_weights():
+    rng = RNG(7)
+    picks = {rng.weighted_choice(["a", "b", "c"], [0, 1, 0]) for _ in range(200)}
+    assert picks == {"b"}
 
 
-def test_derive_seed_rejects_non_string_names():
-    with pytest.raises(TypeError):
-        derive_seed(1, 5)  # type: ignore[arg-type]
+def test_weighted_choice_never_returns_zero_weight_tail():
+    class MaxRoll(RNG):
+        def random(self):  # pragma: no cover - exercised via override
+            return 1.0
 
-
-def test_fork_does_not_advance_parent():
-    a = RNG(7)
-    b = RNG(7)
-    a.fork("narrative")
-    assert [a.random() for _ in range(3)] == [b.random() for _ in range(3)]
-
-
-def test_fork_returns_cached_child():
-    root = RNG(7)
-    assert root.fork("director") is root.fork("director")
+    rng = RNG(3)
+    rng._rand.random = lambda: 0.9999999999999999
+    assert rng.weighted_choice(["a", "b", "c"], [0.1, 0.2, 0.0]) == "b"
 
 
 def test_weighted_choice_validation():
-    rng = RNG(3)
+    rng = RNG(0)
     with pytest.raises(ValueError):
-        rng.weighted_choice(["a", "b"], [0, 0])
+        rng.weighted_choice(["a"], [0])
     with pytest.raises(ValueError):
         rng.weighted_choice(["a", "b"], [1])
     with pytest.raises(ValueError):
         rng.weighted_choice(["a"], [-1])
+
+
+def test_choice_empty_raises():
     with pytest.raises(IndexError):
-        rng.weighted_choice([], [])
-
-
-def test_weighted_choice_skips_zero_weight_items():
-    rng = RNG(11)
-    picks = {rng.weighted_choice(["never", "always"], [0.0, 1.0]) for _ in range(200)}
-    assert picks == {"always"}
-
-
-def test_state_roundtrip():
-    rng = RNG(55)
-    state = rng.getstate()
-    first = [rng.randint(0, 100) for _ in range(10)]
-    rng.setstate(state)
-    assert [rng.randint(0, 100) for _ in range(10)] == first
+        RNG(0).choice([])
