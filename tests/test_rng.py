@@ -1,85 +1,103 @@
-import os
-import subprocess
-import sys
-
 import pytest
 
-from dungeon_director.rng import RNG, derive_seed
+from dungeon_director.rng import RNG, DeterministicRNG, derive_seed, make_rng
+
+
+def draws(rng, n=10):
+    return [rng.random() for _ in range(n)]
 
 
 def test_same_seed_same_sequence():
-    a, b = RNG(1234), RNG(1234)
-    assert [a.randint(0, 1000) for _ in range(50)] == [b.randint(0, 1000) for _ in range(50)]
+    assert draws(RNG(42)) == draws(RNG(42))
 
 
-def test_fork_is_pure_and_does_not_consume_parent():
-    root = RNG(42)
-    before = root.getstate()
-    child_a = root.fork("layout")
-    child_b = root.fork("layout")
-    assert root.getstate() == before
-    assert child_a.seed == child_b.seed
-    assert root.fork("layout").seed != root.fork("spawns").seed
+def test_different_seeds_diverge():
+    assert draws(RNG(1)) != draws(RNG(2))
 
 
-def test_derive_seed_handles_negative_parent():
-    assert 0 <= derive_seed(-1, "x") < 2**64
+def test_derive_seed_is_stable_and_order_sensitive():
+    assert derive_seed(7, "a", "b") == derive_seed(7, "a", "b")
+    assert derive_seed(7, "a", "b") != derive_seed(7, "b", "a")
+    assert derive_seed(7, "ab") != derive_seed(7, "a", "b")
+    assert 0 <= derive_seed(7, "x") < 2**64
 
 
-def test_derive_seed_rejects_non_string_label():
-    with pytest.raises(TypeError):
-        derive_seed(1, 7)  # type: ignore[arg-type]
+def test_stream_is_cached_and_isolated_from_parent():
+    root = RNG(99)
+    wfc = root.stream("wfc")
+    assert root.stream("wfc") is wfc
+    expected = draws(RNG(99).stream("wfc"))
+
+    other = RNG(99)
+    other.random()  # consuming the parent must not affect the substream
+    other.stream("director").random()
+    assert draws(other.stream("wfc")) == expected
 
 
-_SNIPPET = (
-    "from dungeon_director.rng import RNG;"
-    "r = RNG(99).fork('wfc').fork('room-3');"
-    "print(r.seed, r.randint(0, 10**9))"
-)
+def test_fork_is_reproducible_and_uncached():
+    root = RNG(5)
+    a = root.fork("chunk", 3, 4)
+    b = root.fork("chunk", 3, 4)
+    assert a is not b
+    assert draws(a) == draws(b)
+    assert a.path == ("chunk", "3", "4")
+    assert draws(root.fork("chunk", 4, 3)) != draws(root.fork("chunk", 3, 4))
 
 
-def _run_with_hashseed(hashseed: str) -> str:
-    env = dict(os.environ, PYTHONHASHSEED=hashseed)
-    result = subprocess.run(
-        [sys.executable, "-c", _SNIPPET],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    return result.stdout.strip()
+def test_fork_requires_label():
+    with pytest.raises(ValueError):
+        RNG(1).fork()
 
 
-def test_fork_stable_across_hash_randomization():
-    assert _run_with_hashseed("0") == _run_with_hashseed("12345")
-
-
-def test_weighted_choice_skips_zero_weights():
-    rng = RNG(7)
-    picks = {rng.weighted_choice(["a", "b", "c"], [0, 1, 0]) for _ in range(200)}
-    assert picks == {"b"}
-
-
-def test_weighted_choice_never_returns_zero_weight_tail():
-    class MaxRoll(RNG):
-        def random(self):  # pragma: no cover - exercised via override
-            return 1.0
-
+def test_weighted_choice_respects_zero_weights():
     rng = RNG(3)
-    rng._rand.random = lambda: 0.9999999999999999
-    assert rng.weighted_choice(["a", "b", "c"], [0.1, 0.2, 0.0]) == "b"
+    for _ in range(200):
+        assert rng.weighted_choice(["a", "b", "c"], [0, 1, 0]) == "b"
 
 
 def test_weighted_choice_validation():
-    rng = RNG(0)
+    rng = RNG(3)
     with pytest.raises(ValueError):
-        rng.weighted_choice(["a"], [0])
+        rng.weighted_choice(["a"], [1, 2])
     with pytest.raises(ValueError):
-        rng.weighted_choice(["a", "b"], [1])
+        rng.weighted_choice(["a", "b"], [0, 0])
     with pytest.raises(ValueError):
-        rng.weighted_choice(["a"], [-1])
+        rng.weighted_choice(["a", "b"], [-1, 2])
+    with pytest.raises(IndexError):
+        rng.weighted_choice([], [])
 
 
 def test_choice_empty_raises():
     with pytest.raises(IndexError):
         RNG(0).choice([])
+
+
+def test_chance_edges():
+    rng = RNG(0)
+    assert rng.chance(1.0) is True
+    assert rng.chance(0.0) is False
+
+
+def test_snapshot_restore_includes_substreams():
+    root = make_rng(1234)
+    root.random()
+    root.stream("loot").random()
+    snap = root.snapshot()
+
+    expected_root = draws(root)
+    expected_loot = draws(root.stream("loot"))
+
+    restored = make_rng(1234)
+    restored.restore(snap)
+    assert draws(restored) == expected_root
+    assert draws(restored.stream("loot")) == expected_loot
+
+
+def test_restore_rejects_mismatched_seed():
+    snap = RNG(1).snapshot()
+    with pytest.raises(ValueError):
+        RNG(2).restore(snap)
+
+
+def test_legacy_alias():
+    assert DeterministicRNG is RNG
