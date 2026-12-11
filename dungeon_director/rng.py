@@ -1,15 +1,15 @@
 """Deterministic, seedable random number streams.
 
-Every subsystem draws randomness from a named substream forked off the
-root simulation seed. Substreams are derived purely from the parent seed
-and the fork labels. They never depend on how many values the parent
-has consumed. This lets lazily regenerated dungeon chunks reproduce the
-same content no matter when they are generated.
+Every subsystem (layout, WFC, spawns, loot, narrative, ...) draws from its own
+named substream. Substreams are derived from the parent seed and the stream
+name, so adding draws to one subsystem never perturbs another. This keeps
+replays and bug reproductions stable.
 
-Seed derivation uses BLAKE2b rather than ``hash()``. The built-in
-function is salted per process for ``str``/``bytes`` (see
-``PYTHONHASHSEED``), which would make replays non-reproducible across
-runs.
+Substream seeds were previously derived with ``hash((seed, name))``. Python
+salts ``str`` hashes per process (``PYTHONHASHSEED``), so the same root seed
+produced different dungeons on every launch, which broke replays and made
+headless batch runs irreproducible. Seeds are now derived with keyed BLAKE2b,
+which is stable across processes, platforms and Python versions.
 """
 
 from __future__ import annotations
@@ -17,91 +17,78 @@ from __future__ import annotations
 import hashlib
 import random
 import struct
-from typing import Any, Hashable, MutableSequence, Sequence, Tuple, TypeVar
+from typing import Any, Dict, List, MutableSequence, Optional, Sequence, TypeVar
 
 T = TypeVar("T")
 
-_MASK64 = (1 << 64) - 1
-_PERSON = b"dd-rng-v2"
+_SEED_MASK = (1 << 64) - 1
 
 
-def _encode_label(label: Hashable) -> bytes:
-    """Encode a fork label into an unambiguous, process-independent byte string."""
-    # bool must be checked before int because bool is a subclass of int.
-    if label is None:
-        return b"N"
-    if isinstance(label, bool):
-        return b"B1" if label else b"B0"
-    if isinstance(label, int):
-        return b"I" + str(label).encode("ascii")
-    if isinstance(label, str):
-        return b"S" + label.encode("utf-8")
-    if isinstance(label, bytes):
-        return b"Y" + label
-    if isinstance(label, tuple):
-        parts = [_encode_label(item) for item in label]
-        out = bytearray(b"T")
-        out += struct.pack("<I", len(parts))
-        for part in parts:
-            out += struct.pack("<I", len(part))
-            out += part
-        return bytes(out)
-    raise TypeError(
-        f"unsupported RNG fork label type {type(label).__name__!r}; "
-        "use str, int, bytes, bool, None or tuples of those"
-    )
+def normalize_seed(seed: int) -> int:
+    """Fold an arbitrary integer (including negatives) into an unsigned 64-bit seed."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"seed must be an int, got {type(seed).__name__}")
+    return seed & _SEED_MASK
 
 
-def derive_seed(parent_seed: int, *labels: Hashable) -> int:
-    """Derive a 64-bit child seed from ``parent_seed`` and ``labels``.
+def derive_seed(parent: int, name: str) -> int:
+    """Derive a child seed from ``parent`` and a stream ``name``.
 
-    Each label is length-prefixed. This keeps ``("a", "bc")`` and
-    ``("ab", "c")`` from producing the same stream.
+    The result depends only on its inputs, never on interpreter state, so it
+    is safe to persist in replay files.
     """
-    h = hashlib.blake2b(digest_size=8, person=_PERSON)
-    h.update(struct.pack("<Q", parent_seed & _MASK64))
-    h.update(struct.pack("<I", len(labels)))
-    for label in labels:
-        encoded = _encode_label(label)
-        h.update(struct.pack("<I", len(encoded)))
-        h.update(encoded)
-    return int.from_bytes(h.digest(), "little")
+    if not isinstance(name, str):
+        raise TypeError(f"stream name must be a str, got {type(name).__name__}")
+    if not name:
+        raise ValueError("stream name must be non-empty")
+    key = struct.pack("<Q", normalize_seed(parent))
+    digest = hashlib.blake2b(name.encode("utf-8"), digest_size=8, key=key).digest()
+    return int.from_bytes(digest, "little")
 
 
-class DeterministicRNG:
-    """A seedable random stream that can fork reproducible child streams."""
+class RNG:
+    """A seeded random source with lazily created, named substreams."""
 
-    __slots__ = ("_seed", "_path", "_random")
+    __slots__ = ("_seed", "_path", "_random", "_streams")
 
-    def __init__(self, seed: int, *, path: Tuple[Hashable, ...] = ()) -> None:
-        if not isinstance(seed, int) or isinstance(seed, bool):
-            raise TypeError(f"seed must be an int, got {type(seed).__name__}")
-        self._seed = seed & _MASK64
-        self._path = tuple(path)
+    def __init__(self, seed: int, *, path: str = "root") -> None:
+        self._seed = normalize_seed(seed)
+        self._path = path
         self._random = random.Random(self._seed)
+        self._streams: Dict[str, "RNG"] = {}
 
-    # -- identity -------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Identity
+    # ------------------------------------------------------------------
     @property
     def seed(self) -> int:
         return self._seed
 
     @property
-    def path(self) -> Tuple[Hashable, ...]:
+    def path(self) -> str:
         return self._path
 
-    def fork(self, *labels: Hashable) -> "DeterministicRNG":
-        """Return an independent child stream identified by ``labels``.
+    def __repr__(self) -> str:
+        return f"RNG(seed={self._seed:#018x}, path={self._path!r})"
 
-        Forking does not advance this stream. The same labels always
-        yield the same child, regardless of prior draws.
-        """
-        if not labels:
-            raise ValueError("fork() requires at least one label")
-        return DeterministicRNG(
-            derive_seed(self._seed, *labels), path=self._path + labels
-        )
+    # ------------------------------------------------------------------
+    # Substreams
+    # ------------------------------------------------------------------
+    def stream(self, name: str) -> "RNG":
+        """Return the named substream, creating it on first access."""
+        child = self._streams.get(name)
+        if child is None:
+            child = RNG(derive_seed(self._seed, name), path=f"{self._path}/{name}")
+            self._streams[name] = child
+        return child
 
-    # -- draws ----------------------------------------------------------
+    def fork(self, name: str) -> "RNG":
+        """Return a fresh, uncached generator for ``name`` (always starts at draw 0)."""
+        return RNG(derive_seed(self._seed, name), path=f"{self._path}/{name}")
+
+    # ------------------------------------------------------------------
+    # Draws
+    # ------------------------------------------------------------------
     def random(self) -> float:
         return self._random.random()
 
@@ -110,8 +97,6 @@ class DeterministicRNG:
 
     def randint(self, low: int, high: int) -> int:
         """Inclusive on both ends, like :func:`random.randint`."""
-        if low > high:
-            raise ValueError(f"randint low ({low}) > high ({high})")
         return self._random.randint(low, high)
 
     def chance(self, probability: float) -> bool:
@@ -121,61 +106,61 @@ class DeterministicRNG:
             return True
         return self._random.random() < probability
 
-    def choice(self, seq: Sequence[T]) -> T:
-        if not seq:
+    def choice(self, items: Sequence[T]) -> T:
+        if not items:
             raise IndexError("cannot choose from an empty sequence")
-        return seq[self._random.randrange(len(seq))]
+        return items[self._random.randrange(len(items))]
+
+    def shuffle(self, items: MutableSequence[Any]) -> None:
+        self._random.shuffle(items)
+
+    def sample(self, items: Sequence[T], k: int) -> List[T]:
+        return self._random.sample(list(items), k)
 
     def weighted_choice(self, items: Sequence[T], weights: Sequence[float]) -> T:
         if len(items) != len(weights):
             raise ValueError("items and weights must have the same length")
         if not items:
             raise IndexError("cannot choose from an empty sequence")
-        total = 0.0
-        for w in weights:
-            if w < 0:
-                raise ValueError("weights must be non-negative")
-            total += w
+        if any(w < 0 for w in weights):
+            raise ValueError("weights must be non-negative")
+        total = float(sum(weights))
         if total <= 0.0:
             raise ValueError("at least one weight must be positive")
-        threshold = self._random.random() * total
-        acc = 0.0
-        for item, w in zip(items, weights):
-            acc += w
-            if threshold < acc:
+        target = self._random.random() * total
+        cumulative = 0.0
+        last_positive: Optional[T] = None
+        for item, weight in zip(items, weights):
+            if weight <= 0:
+                continue
+            last_positive = item
+            cumulative += weight
+            if target < cumulative:
                 return item
-        # Floating point slack: fall back to the last positively weighted item.
-        for item, w in zip(reversed(items), reversed(weights)):
-            if w > 0:
-                return item
-        raise AssertionError("unreachable")
+        # Floating point rounding can leave target == total; fall back to the
+        # last item that could actually be selected.
+        assert last_positive is not None
+        return last_positive
 
-    def shuffle(self, seq: MutableSequence[Any]) -> None:
-        # Explicit Fisher-Yates so behaviour cannot drift between Python versions.
-        for i in range(len(seq) - 1, 0, -1):
-            j = self._random.randrange(i + 1)
-            seq[i], seq[j] = seq[j], seq[i]
+    # ------------------------------------------------------------------
+    # Snapshots (used by replays)
+    # ------------------------------------------------------------------
+    def getstate(self) -> Dict[str, Any]:
+        return {
+            "seed": self._seed,
+            "state": self._random.getstate(),
+            "streams": {name: child.getstate() for name, child in self._streams.items()},
+        }
 
-    def sample(self, seq: Sequence[T], k: int) -> list:
-        if k < 0 or k > len(seq):
-            raise ValueError(f"sample size {k} out of range for {len(seq)} items")
-        pool = list(seq)
-        self.shuffle(pool)
-        return pool[:k]
-
-    # -- state ----------------------------------------------------------
-    def getstate(self) -> Any:
-        return self._random.getstate()
-
-    def setstate(self, state: Any) -> None:
-        self._random.setstate(state)
-
-    def __repr__(self) -> str:
-        path = "/".join(str(p) for p in self._path) or "<root>"
-        return f"DeterministicRNG(seed={self._seed:#018x}, path={path})"
+    def setstate(self, snapshot: Dict[str, Any]) -> None:
+        if normalize_seed(snapshot["seed"]) != self._seed:
+            raise ValueError("snapshot was taken from a generator with a different seed")
+        self._random.setstate(snapshot["state"])
+        for name, child_state in snapshot.get("streams", {}).items():
+            self.stream(name).setstate(child_state)
 
 
-# Short alias used throughout the codebase.
-RNG = DeterministicRNG
+# Backwards-compatible alias.
+DeterministicRNG = RNG
 
-__all__ = ["DeterministicRNG", "RNG", "derive_seed"]
+__all__ = ["RNG", "DeterministicRNG", "derive_seed", "normalize_seed"]

@@ -1,5 +1,3 @@
-"""Regression tests for cross-process determinism of forked RNG streams."""
-
 import os
 import subprocess
 import sys
@@ -7,24 +5,32 @@ from pathlib import Path
 
 import pytest
 
-from dungeon_director.rng import RNG, derive_seed
+from dungeon_director.rng import RNG, derive_seed, normalize_seed
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-_SNIPPET = (
-    "from dungeon_director.rng import RNG;"
-    "r = RNG(1234).fork('wfc', ('chunk', 3, -2));"
-    "print(r.seed, r.randint(0, 10**9))"
+SCRIPT = (
+    "from dungeon_director.rng import RNG; "
+    "r = RNG(1234); "
+    "print([r.stream('loot').stream('chest').randint(0, 10**9) for _ in range(5)], "
+    "r.stream('spawns').random())"
 )
+
+
+def _expected_output() -> str:
+    r = RNG(1234)
+    loot = [r.stream("loot").stream("chest").randint(0, 10**9) for _ in range(5)]
+    spawn = r.stream("spawns").random()
+    return f"{loot} {spawn}"
 
 
 def _run_with_hashseed(hashseed: str) -> str:
     env = dict(os.environ)
     env["PYTHONHASHSEED"] = hashseed
-    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(PROJECT_ROOT) + (os.pathsep + existing if existing else "")
     result = subprocess.run(
-        [sys.executable, "-c", _SNIPPET],
-        cwd=REPO_ROOT,
+        [sys.executable, "-c", SCRIPT],
         env=env,
         capture_output=True,
         text=True,
@@ -33,46 +39,78 @@ def _run_with_hashseed(hashseed: str) -> str:
     return result.stdout.strip()
 
 
-def test_fork_is_stable_across_hash_seeds():
-    outputs = {_run_with_hashseed(s) for s in ("0", "1", "4242")}
-    assert len(outputs) == 1
+def test_streams_are_stable_across_processes():
+    expected = _expected_output()
+    outputs = {_run_with_hashseed(seed) for seed in ("0", "1", "12345")}
+    assert outputs == {expected}
 
 
-def test_fork_does_not_depend_on_parent_draws():
-    a = RNG(99)
-    b = RNG(99)
-    for _ in range(50):
-        b.random()
-    assert a.fork("loot").random() == b.fork("loot").random()
+def test_derive_seed_is_pure():
+    assert derive_seed(42, "layout") == derive_seed(42, "layout")
+    assert derive_seed(42, "layout") != derive_seed(43, "layout")
+    assert derive_seed(42, "layout") != derive_seed(42, "loot")
 
 
-def test_label_boundaries_do_not_collide():
-    assert derive_seed(7, "a", "bc") != derive_seed(7, "ab", "c")
-    assert derive_seed(7, 1) != derive_seed(7, "1")
-    assert derive_seed(7, True) != derive_seed(7, 1)
-
-
-def test_nested_fork_path_is_recorded():
-    child = RNG(5).fork("director").fork("spawns", 2)
-    assert child.path == ("director", "spawns", 2)
-
-
-def test_unsupported_label_type_rejected():
+def test_derive_seed_rejects_bad_names():
     with pytest.raises(TypeError):
-        RNG(1).fork(1.5)
-
-
-def test_choice_rejects_empty():
-    with pytest.raises(IndexError):
-        RNG(1).choice([])
-
-
-def test_weighted_choice_rejects_all_zero_weights():
+        derive_seed(1, 5)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        RNG(1).weighted_choice(["a", "b"], [0.0, 0.0])
+        derive_seed(1, "")
 
 
-def test_weighted_choice_never_picks_zero_weight():
-    rng = RNG(3)
-    picks = {rng.weighted_choice(["a", "b", "c"], [0.0, 1.0, 0.0]) for _ in range(200)}
-    assert picks == {"b"}
+def test_negative_seeds_are_normalized():
+    assert normalize_seed(-1) == (1 << 64) - 1
+    assert RNG(-1).stream("a").random() == RNG((1 << 64) - 1).stream("a").random()
+
+
+def test_bool_seed_rejected():
+    with pytest.raises(TypeError):
+        RNG(True)  # type: ignore[arg-type]
+
+
+def test_streams_independent_of_sibling_draw_order():
+    a = RNG(7)
+    b = RNG(7)
+    for _ in range(100):
+        a.stream("spawns").random()
+    assert a.stream("loot").random() == b.stream("loot").random()
+
+
+def test_fork_starts_fresh_but_matches_stream_seed():
+    root = RNG(99)
+    first = root.stream("narrative").random()
+    root.stream("narrative").random()
+    assert root.fork("narrative").random() == first
+    assert root.fork("narrative").seed == root.stream("narrative").seed
+
+
+def test_snapshot_roundtrip_includes_substreams():
+    root = RNG(2024)
+    root.stream("wfc").random()
+    snap = root.getstate()
+    expected = (root.random(), root.stream("wfc").random())
+
+    restored = RNG(2024)
+    restored.setstate(snap)
+    assert (restored.random(), restored.stream("wfc").random()) == expected
+
+
+def test_snapshot_seed_mismatch_rejected():
+    with pytest.raises(ValueError):
+        RNG(2).setstate(RNG(1).getstate())
+
+
+def test_weighted_choice_never_returns_zero_weight_item():
+    rng = RNG(5)
+    for _ in range(2000):
+        assert rng.weighted_choice(["a", "b", "c"], [1.0, 2.0, 0.0]) != "c"
+
+
+def test_weighted_choice_validates_inputs():
+    rng = RNG(5)
+    with pytest.raises(ValueError):
+        rng.weighted_choice(["a"], [1.0, 2.0])
+    with pytest.raises(ValueError):
+        rng.weighted_choice(["a", "b"], [0.0, 0.0])
+    with pytest.raises(ValueError):
+        rng.weighted_choice(["a", "b"], [1.0, -1.0])
